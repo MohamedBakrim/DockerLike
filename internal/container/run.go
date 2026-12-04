@@ -58,19 +58,28 @@ func Run(args []string) error {
 	// teardown always has a complete picture even if reexec fails.
 	if err := setupHost(cfg); err != nil {
 		_ = teardownHost(ConfigToState(cfg, id, 0, cmd))
+		_ = DeleteState(id)
 		return fmt.Errorf("host setup: %w", err)
 	}
 
-	pid, runErr := reexecInNamespaces(cfg)
+	proc, err := reexecInNamespaces(cfg)
+	if err != nil {
+		_ = teardownHost(ConfigToState(cfg, id, 0, cmd))
+		_ = DeleteState(id)
+		return fmt.Errorf("start container: %w", err)
+	}
 
+	// Record state as soon as the wrapper is alive. Waiting first would make
+	// a running container invisible to ps and unmanageable by rm.
+	pid := proc.Process.Pid
 	state := ConfigToState(cfg, id, pid, cmd)
 	state.StartedAt = timeNow()
 	if err := WriteState(state); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: write state: %v\n", err)
 	}
-	if pid > 0 {
-		fmt.Println(id)
-	}
+
+	runErr := waitInNamespaces(proc)
+	fmt.Println(id)
 
 	return runErr
 }

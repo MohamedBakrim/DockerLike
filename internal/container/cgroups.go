@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
+	"time"
 )
 
 func setupCgroup(cfg Config) error {
@@ -42,4 +44,41 @@ func writeFile(path, content string) error {
 		return fmt.Errorf("write %s=%q: %w", path, content, err)
 	}
 	return nil
+}
+
+// killCgroup sends SIGKILL to every process in the leaf and waits for the
+// kernel to release them. Killing only the ip netns exec wrapper leaves the
+// container init and its children alive, which keeps the cgroup non-empty
+// and makes the leaf impossible to rmdir.
+func killCgroup(cgroup string) error {
+	if cgroup == "" {
+		return nil
+	}
+	if _, err := os.Stat(cgroup); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", cgroup, err)
+	}
+
+	killPath := cgroup + "/cgroup.kill"
+	if err := os.WriteFile(killPath, []byte("1"), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", killPath, err)
+	}
+
+	procs := cgroup + "/cgroup.procs"
+	for i := 0; i < 200; i++ {
+		data, err := os.ReadFile(procs)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("read %s: %w", procs, err)
+		}
+		if strings.TrimSpace(string(data)) == "" {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return fmt.Errorf("cgroup %s still has processes after kill", cgroup)
 }

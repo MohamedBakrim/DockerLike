@@ -9,12 +9,13 @@ import (
 )
 
 // reexecInNamespaces spawns the current binary inside the configured netns
-// and namespaces, handing off to the `init` subcommand. Returns the PID of
-// the ip netns exec wrapper so the caller can record it in state for ps/rm.
-func reexecInNamespaces(cfg Config) (int, error) {
+// and namespaces, handing off to the `init` subcommand. It returns the
+// started process without waiting: the caller records state first so a
+// long-running container is visible to ps and manageable by rm.
+func reexecInNamespaces(cfg Config) (*exec.Cmd, error) {
 	self, err := os.Executable()
 	if err != nil {
-		return 0, fmt.Errorf("locate self: %w", err)
+		return nil, fmt.Errorf("locate self: %w", err)
 	}
 	args := []string{
 		"netns", "exec", cfg.Netns,
@@ -33,20 +34,24 @@ func reexecInNamespaces(cfg Config) (int, error) {
 	)
 
 	if err := cmd.Start(); err != nil {
-		return 0, fmt.Errorf("start ip netns exec: %w", err)
+		return nil, fmt.Errorf("start ip netns exec: %w", err)
 	}
-	pid := cmd.Process.Pid
+	return cmd, nil
+}
 
-	err = cmd.Wait()
+// waitInNamespaces waits for the wrapper started by reexecInNamespaces and
+// reports a non-zero container exit as an error.
+func waitInNamespaces(cmd *exec.Cmd) error {
+	err := cmd.Wait()
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Exited() {
-				return pid, fmt.Errorf("container exited with %d", ws.ExitStatus())
+				return fmt.Errorf("container exited with %d", ws.ExitStatus())
 			}
 		}
-		return pid, err
+		return err
 	}
-	return pid, nil
+	return nil
 }
 
 // Init runs as PID 1 inside the new namespaces. It builds the container
