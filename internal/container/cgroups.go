@@ -34,6 +34,7 @@ func setupCgroup(cfg Config) error {
 		return err
 	}
 	return nil
+
 }
 
 func writeFile(path, content string) error {
