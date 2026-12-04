@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	defaultRootfs = "/home/idk/mycontainer/rootfs"
+	defaultRootfs = "/home/idk/rootfs"
 	cgroupParent  = "/sys/fs/cgroup/user.slice/user-1000.slice"
 )
 

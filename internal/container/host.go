@@ -2,22 +2,32 @@ package container
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"time"
 )
+
+// Linux caps interface names at 15 chars (IFNAMSIZ-1). Our netns name is
+// "m3alem-" + 12-hex-id (19 chars) — too long. Truncate to the last 6 hex
+// chars: "veth-" (5) + 6 = 11 chars, "vethc-" (6) + 6 = 12 chars. Both safe.
+func ifaceID(netns string) string {
+	if len(netns) >= 6 {
+		return netns[len(netns)-6:]
+	}
+	return netns
+}
+
+func hostVethName(netns string) string { return "veth-" + ifaceID(netns) }
+func contVethName(netns string) string { return "vethc-" + ifaceID(netns) }
 
 // setupHost creates the per-container host resources: cgroup leaf, netns,
 // veth pair, and iptables rules. All resources are named after the container
 // ID so teardown can find them without guessing.
 func setupHost(cfg Config) error {
-	// cgroup leaf. Controllers are already delegated to user-1000.slice
-	// on this host; we only create the leaf and set limits.
-	if err := os.MkdirAll(cfg.Cgroup, 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", cfg.Cgroup, err)
-	}
-	if _, err := os.Stat(cfg.Cgroup + "/cgroup.procs"); err != nil {
-		return fmt.Errorf("cgroup.procs missing at %s (controllers not delegated?): %w", cfg.Cgroup, err)
+	// cgroup leaf. Create, apply limits, and join. The join MUST happen
+	// here, before reexecInNamespaces: ip netns exec remounts /sys and
+	// hides /sys/fs/cgroup, so a write after that point cannot reach it.
+	if err := setupCgroup(cfg); err != nil {
+		return err
 	}
 
 	// netns
@@ -25,9 +35,10 @@ func setupHost(cfg Config) error {
 		return fmt.Errorf("create netns %s: %w", cfg.Netns, err)
 	}
 
-	// veth pair, host side up, container side into the netns
-	hostVeth := "veth-" + cfg.Netns // veth-m3alem-<id>
-	contVeth := "vethc-" + cfg.Netns
+	// veth pair, host side up, container side into the netns.
+	// Names are shortened to fit the 15-char Linux ifname limit.
+	hostVeth := hostVethName(cfg.Netns)
+	contVeth := contVethName(cfg.Netns)
 
 	if err := mustRun("ip", "link", "add", hostVeth, "type", "veth", "peer", "name", contVeth); err != nil {
 		return fmt.Errorf("create veth pair: %w", err)
@@ -88,9 +99,6 @@ func setupHost(cfg Config) error {
 		"-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"); err != nil {
 		return fmt.Errorf("forward in rule: %w", err)
 	}
-	if err := setupCgroup(cfg); err != nil {
-		return err
-	}
 
 	return nil
 }
@@ -101,8 +109,8 @@ func ConfigToState(cfg Config, id string, pid int, cmd []string) State {
 		Rootfs:   cfg.Rootfs,
 		Netns:    cfg.Netns,
 		Cgroup:   cfg.Cgroup,
-		HostVeth: "veth-" + cfg.Netns,
-		ContVeth: "vethc-" + cfg.Netns,
+		HostVeth: hostVethName(cfg.Netns),
+		ContVeth: contVethName(cfg.Netns),
 		HostIP:   "10.200.1.1",
 		ContIP:   "10.200.1." + fmt.Sprint(100+hashID(cfg.Netns)%100),
 		Command:  cmd,
