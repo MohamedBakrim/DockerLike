@@ -13,13 +13,15 @@ import (
 const defaultCgroupRoot = "/sys/fs/cgroup/user.slice"
 
 type Config struct {
-	Rootfs  string
-	Cgroup  string
-	Netns   string
-	CPU     float64
-	Memory  int
-	Pids    int
-	Command []string
+	Rootfs     string
+	Cgroup     string
+	Netns      string
+	CPU        float64
+	Memory     int
+	Pids       int
+	Command    []string
+	Overlay    bool
+	OverlayDir string
 }
 
 // detectedRootfs picks a default container root filesystem. sudo resets HOME
@@ -70,6 +72,7 @@ func Run(args []string) error {
 	mem := fs.Int("mem", 128, "memory limit in MiB")
 	pids := fs.Int("pids", 16, "max number of PIDs")
 	rootfs := fs.String("rootfs", detectedRootfs(), "path to the container root filesystem")
+	overlay := fs.Bool("overlay", false, "mount an overlayfs writable layer over the rootfs")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -96,6 +99,12 @@ func Run(args []string) error {
 		Memory:  *mem,
 		Pids:    *pids,
 		Command: cmd,
+		Overlay: *overlay,
+	}
+	// Keep the writable layer with the rest of the container state so rm
+	// removes it in one go. These directories are created by init.
+	if cfg.Overlay {
+		cfg.OverlayDir = filepath.Join(StateDir(id), "overlay")
 	}
 
 	// Host resources first (including the cgroup join — see host.go), so

@@ -12,7 +12,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `m3alem - a tiny container runtime
 
 Usage:
-  m3alem run [--cpu PCT] [--mem MiB] [--pids N] [--rootfs PATH] -- CMD [ARGS...]
+  m3alem run [--cpu PCT] [--mem MiB] [--pids N] [--rootfs PATH] [--overlay] -- CMD [ARGS...]
   m3alem ps
   m3alem rm [--force] ID
   m3alem help
@@ -23,6 +23,8 @@ Flags for run:
   --pids   max number of PIDs (default 16)
   --rootfs container root filesystem (default: $HOME/rootfs;
            set M3ALEM_ROOTFS to override)
+  --overlay mount an overlayfs writable layer over the rootfs; the base
+            rootfs stays read-only and the layer is removed by rm
 
 Flags for rm:
   --force kill the container if still running before cleanup

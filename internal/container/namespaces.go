@@ -2,10 +2,12 @@ package container
 
 import (
 	"fmt"
-	"golang.org/x/sys/unix"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // reexecInNamespaces spawns the current binary inside the configured netns
@@ -32,6 +34,12 @@ func reexecInNamespaces(cfg Config) (*exec.Cmd, error) {
 		"M3ALEM_ROOTFS="+cfg.Rootfs,
 		"M3ALEM_NETNS="+cfg.Netns,
 	)
+	if cfg.Overlay {
+		cmd.Env = append(cmd.Env,
+			"M3ALEM_OVERLAY=1",
+			"M3ALEM_OVERLAY_DIR="+cfg.OverlayDir,
+		)
+	}
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start ip netns exec: %w", err)
@@ -72,8 +80,19 @@ func Init(args []string) error {
 		return fmt.Errorf("make-rprivate /: %w", err)
 	}
 
-	if err := unix.Mount(rootfs, rootfs, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
-		return fmt.Errorf("bind %s on itself: %w", rootfs, err)
+	// With overlay enabled, the merged mount is already a mount point and
+	// becomes the new root directly. Without it, make the rootfs a mount
+	// point so pivot_root can use it.
+	if os.Getenv("M3ALEM_OVERLAY") == "1" {
+		merged, err := mountOverlay(rootfs)
+		if err != nil {
+			return err
+		}
+		rootfs = merged
+	} else {
+		if err := unix.Mount(rootfs, rootfs, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+			return fmt.Errorf("bind %s on itself: %w", rootfs, err)
+		}
 	}
 
 	if err := unix.Mount("proc", rootfs+"/proc", "proc", 0, ""); err != nil {
@@ -111,4 +130,30 @@ func Init(args []string) error {
 	}
 
 	return syscall.Exec(args[0], args, os.Environ())
+}
+
+// mountOverlay mounts an overlayfs with the container rootfs as the read-only
+// lower layer and a per-container upper/work pair. The upper and work dirs
+// live under the container state directory (on /run) so rm removes them along
+// with the rest of the state. Returns the merged mountpoint to pivot into.
+func mountOverlay(lower string) (string, error) {
+	dir := os.Getenv("M3ALEM_OVERLAY_DIR")
+	if dir == "" {
+		return "", fmt.Errorf("init: M3ALEM_OVERLAY_DIR not set")
+	}
+
+	upper := filepath.Join(dir, "upper")
+	work := filepath.Join(dir, "work")
+	merged := filepath.Join(dir, "merged")
+	for _, d := range []string{upper, work, merged} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return "", fmt.Errorf("create overlay dir %s: %w", d, err)
+		}
+	}
+
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work)
+	if err := unix.Mount("overlay", merged, "overlay", 0, opts); err != nil {
+		return "", fmt.Errorf("mount overlay (lower=%s, upper=%s): %w", lower, upper, err)
+	}
+	return merged, nil
 }
