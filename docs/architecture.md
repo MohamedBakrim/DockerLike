@@ -27,9 +27,10 @@ main.go
 Inside the new namespaces, `m3alem init` runs as PID 1 and:
 
 1. makes `/` recursively private (`MS_REC|MS_PRIVATE`),
-2. bind-mounts the rootfs onto itself,
+2. (with `--overlay`) mounts an overlayfs over the rootfs; otherwise
+   bind-mounts the rootfs onto itself,
 3. mounts `proc`, `sysfs` and bind-mounts `/dev`,
-4. `chdir`s into the rootfs,
+4. `chdir`s into the rootfs (the overlay's merged mount when enabled),
 5. creates `old_root`, calls `pivot_root(".", "old_root")`, unmounts it
    lazily and removes it,
 6. sets the hostname to `m3alem`,
@@ -72,12 +73,36 @@ impossible to remove. `cgroup.kill` (cgroup v2) kills the whole subtree, and
 survive a reboot, so keeping state there avoids stale entries that point at
 resources the kernel already destroyed.
 
+## Overlay filesystem
+
+With `--overlay`, `init` mounts:
+
+```
+overlay on <state>/overlay/merged type overlay
+  (rw, lowerdir=<rootfs>,
+       upperdir=<state>/overlay/upper,
+       workdir=<state>/overlay/work)
+```
+
+The base rootfs is the read-only lower layer. Writes (including `old_root`
+during the pivot) go to the upper layer, and the merged mount becomes the new
+root. The base rootfs is never modified.
+
+The mount is created inside the container's mount namespace, so it disappears
+when the container exits. The upper and work directories remain under the
+state directory until `rm` deletes the container state. Because that directory
+is on `/run` (tmpfs), the writable layer is ephemeral and memory-backed.
+
+Without `--overlay`, `init` bind-mounts the rootfs onto itself and pivot_roots
+directly into it, so writes land in the rootfs.
+
 ## Resource naming
 
 | Resource | Name / value |
 | --- | --- |
 | Container ID | 12 random hex chars |
 | State dir | `/run/m3alem/<id>/` |
+| overlay layer | `/run/m3alem/<id>/overlay/{upper,work,merged}` |
 | cgroup parent | `/sys/fs/cgroup/user.slice/user-<uid>.slice` |
 | cgroup leaf | `<parent>/m3alem-<id>` |
 | netns | `m3alem-<id>` |
@@ -140,7 +165,9 @@ unrelated firewall configuration.
 
 `ps` reads all state directories and probes `pid` with signal 0 to report
 `running` or `stopped`. `rm` reads the same document to find and remove the
-host resources in reverse setup order.
+host resources in reverse setup order. When `--overlay` was used, the writable
+layer lives at `<state dir>/overlay/` and is removed together with the state
+directory.
 
 ## Security model
 
@@ -151,6 +178,7 @@ provide defense in depth:
 - no seccomp filters,
 - no capability bounding/dropping,
 - no LSM (AppArmor/SELinux) integration,
-- no read-only rootfs enforcement.
+- no read-only rootfs enforcement (the overlay lower layer is read-only, but
+  the merged root is writable).
 
 Treat it as an educational tool and run it only in a disposable VM or WSL2.

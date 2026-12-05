@@ -23,6 +23,7 @@ pairs and iptables NAT — in a few hundred lines you can read in one sitting.
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [Usage](#usage)
+- [Overlay filesystem](#overlay-filesystem)
 - [Verify it works](#verify-it-works)
 - [Configuration](#configuration)
 - [Repository layout](#repository-layout)
@@ -42,7 +43,7 @@ creates the isolation, joins the cgroup, sets up networking, `pivot_root`s
 into the rootfs and execs your command as PID 1.
 
 It is **not** a Docker replacement and is **not** production-ready. It has
-no image registry, no overlay filesystem, no user namespaces and no seccomp.
+no image registry, no user namespaces, no seccomp and no multi-layer images.
 Run it in a disposable VM or WSL2.
 
 ## Features
@@ -51,6 +52,8 @@ Run it in a disposable VM or WSL2.
 - **Network namespace** per container, plus a **veth pair** and **iptables NAT**
 - **cgroups v2** limits for CPU, memory and PID count
 - **`pivot_root`** into a real root filesystem (not just `chroot`)
+- **Optional overlayfs** writable layer per container; the base rootfs stays
+  read-only and the layer is removed by `rm`
 - **Lifecycle commands**: `run`, `ps`, `rm` (with `--force`)
 - **Persistent state** under `/run/m3alem` so `ps`/`rm` can find host resources
 - **Portable paths**: rootfs auto-detection, `--rootfs` flag and `M3ALEM_ROOTFS`
@@ -72,6 +75,7 @@ sudo m3alem run -- /bin/bash
              └─ ip netns exec m3alem-<id> \
                   unshare --pid --uts --mount --ipc --fork --mount-proc \
                     m3alem init -- /bin/bash
+                      ├─ (optional) mount overlayfs over the rootfs
                       ├─ mount proc, sysfs and /dev into the rootfs
                       ├─ pivot_root into the rootfs
                       ├─ sethostname("m3alem")
@@ -127,11 +131,24 @@ Ubuntu rootfs works well:
 ```bash
 sudo apt update
 sudo apt install -y debootstrap
-sudo debootstrap --variant=minbase noble "$HOME/rootfs" http://archive.ubuntu.com/ubuntu/
+sudo debootstrap --variant=minbase --include=iproute2,iputils-ping \
+  noble "$HOME/rootfs" http://archive.ubuntu.com/ubuntu/
 ```
 
 Adjust `noble` to your Ubuntu release. The runtime bind-mounts `/dev` and
 mounts `/proc` and `/sys` itself, so the rootfs does not need those populated.
+
+`minbase` does not include `ip` or `ping`. If you already created a rootfs,
+install them into it:
+
+```bash
+sudo mount --bind /dev "$HOME/rootfs/dev"
+sudo mount -t proc proc "$HOME/rootfs/proc"
+sudo mount -t sysfs sysfs "$HOME/rootfs/sys"
+sudo chroot "$HOME/rootfs" apt-get update
+sudo chroot "$HOME/rootfs" apt-get install -y iproute2 iputils-ping
+sudo umount "$HOME/rootfs/proc" "$HOME/rootfs/sys" "$HOME/rootfs/dev"
+```
 
 ### 3. Run a container
 
@@ -145,7 +162,7 @@ namespace and cgroup limits.
 ## Usage
 
 ```
-m3alem run [--cpu PCT] [--mem MiB] [--pids N] [--rootfs PATH] -- CMD [ARGS...]
+m3alem run [--cpu PCT] [--mem MiB] [--pids N] [--rootfs PATH] [--overlay] -- CMD [ARGS...]
 m3alem ps
 m3alem rm [--force] ID
 m3alem help
@@ -159,6 +176,7 @@ m3alem help
 | `--mem` | `128` | Memory limit in MiB (written to `memory.max`) |
 | `--pids` | `16` | Maximum number of PIDs (written to `pids.max`) |
 | `--rootfs` | detected | Path to the container root filesystem |
+| `--overlay` | off | Mount an overlayfs writable layer; the base rootfs stays read-only |
 
 Examples:
 
@@ -177,6 +195,9 @@ sudo m3alem run --rootfs /srv/rootfs -- /bin/sh
 
 # Network check (NAT through the host)
 sudo m3alem run -- /bin/sh -c 'ping -c 2 8.8.8.8'
+
+# Copy-on-write rootfs: writes stay in a per-container overlay layer
+sudo m3alem run --overlay -- /bin/bash
 ```
 
 ### `ps`
@@ -203,6 +224,38 @@ sudo m3alem rm --force <ID>
 
 `rm` tears down, in order: cgroup (with `cgroup.kill`), netns, host veth and
 the container's iptables rules.
+
+## Overlay filesystem
+
+Pass `--overlay` to run on a writable overlay instead of writing into the base
+rootfs:
+
+```bash
+sudo m3alem run --overlay -- /bin/bash
+```
+
+m3alem mounts an overlayfs with:
+
+| Layer | Path |
+| --- | --- |
+| lowerdir (read-only) | your rootfs |
+| upperdir (writes) | `/run/m3alem/<id>/overlay/upper` |
+| workdir | `/run/m3alem/<id>/overlay/work` |
+| merged (becomes `/`) | `/run/m3alem/<id>/overlay/merged` |
+
+Inside the container the root is an overlay mount:
+
+```console
+root@m3alem:/# grep ' / ' /proc/mounts
+overlay / overlay rw,relatime,lowerdir=/home/you/rootfs,upperdir=/run/m3alem/<id>/overlay/upper,workdir=/run/m3alem/<id>/overlay/work 0 0
+```
+
+Writes go to the upper layer, so the base rootfs is untouched. Because the
+layer lives under the container state directory on `/run` (tmpfs), it is
+ephemeral and memory-backed; `m3alem rm <id>` deletes it.
+
+Without `--overlay`, m3alem bind-mounts the rootfs directly (the original
+behavior), so writes persist in the rootfs.
 
 ## Verify it works
 
@@ -342,10 +395,23 @@ needs.
 The runtime does not configure DNS. Add a working `/etc/resolv.conf` to your
 rootfs.
 
+### `ip: command not found` / `ping: command not found`
+
+Those tools are not part of a `debootstrap --variant=minbase` rootfs. Install
+them into the rootfs (see [Quick start](#quick-start)) or use a fuller rootfs.
+
+### Overlay mount fails (`invalid argument`, `not supported`)
+
+The rootfs must be on a filesystem that supports overlayfs, and the upper and
+work directories must be on the same filesystem. m3alem puts them on `/run`
+(tmpfs), which works on WSL2 and normal Linux. If your rootfs lives on a
+filesystem without overlay support, run without `--overlay`.
+
 ## Limitations
 
 - **No image support.** You supply a rootfs; there is no registry/OCI pull.
-- **No overlayfs.** Writes go directly to the rootfs.
+- **Single-layer overlay.** `--overlay` provides one writable upper layer;
+  there is no multi-layer image graph.
 - **No user namespaces.** The container's root is the host's root. This is a
   teaching project; run it only in a disposable environment.
 - **No seccomp, capabilities dropping, or LSM policy.**
@@ -358,7 +424,8 @@ rootfs.
 ## Roadmap
 
 - [ ] `exec` and `logs`
-- [ ] OCI image pull + overlayfs
+- [x] Optional overlayfs writable layer
+- [ ] OCI image pull + multi-layer images
 - [ ] User namespaces and capability dropping
 - [ ] seccomp profile
 - [ ] Port publishing (`-p`)
