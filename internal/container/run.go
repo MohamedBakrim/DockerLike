@@ -5,12 +5,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
 )
 
-const (
-	defaultRootfs = "/home/idk/rootfs"
-	cgroupParent  = "/sys/fs/cgroup/user.slice/user-1000.slice"
-)
+const defaultCgroupRoot = "/sys/fs/cgroup/user.slice"
 
 type Config struct {
 	Rootfs  string
@@ -22,6 +22,44 @@ type Config struct {
 	Command []string
 }
 
+// detectedRootfs picks a default container root filesystem. sudo resets HOME
+// to /root, so SUDO_USER is used to recover the invoking user's home and keep
+// `sudo m3alem run` pointed at their rootfs. M3ALEM_ROOTFS always wins.
+func detectedRootfs() string {
+	if p := os.Getenv("M3ALEM_ROOTFS"); p != "" {
+		return p
+	}
+
+	home := os.Getenv("HOME")
+	if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" {
+		if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
+			home = u.HomeDir
+		}
+	}
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = h
+		}
+	}
+	if home == "" {
+		home = "/root"
+	}
+	return filepath.Join(home, "rootfs")
+}
+
+// cgroupParent returns the delegated systemd user slice for the invoking
+// user. sudo runs the process as root while the controllers stay delegated to
+// the user that invoked it, so SUDO_UID is preferred over the current UID.
+func cgroupParent() string {
+	uid := os.Getuid()
+	if s := os.Getenv("SUDO_UID"); s != "" {
+		if v, err := strconv.Atoi(s); err == nil {
+			uid = v
+		}
+	}
+	return fmt.Sprintf("%s/user-%d.slice", defaultCgroupRoot, uid)
+}
+
 func Run(args []string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("run requires root: use sudo")
@@ -31,6 +69,7 @@ func Run(args []string) error {
 	cpu := fs.Float64("cpu", 0.1, "CPU quota as a fraction of one CPU")
 	mem := fs.Int("mem", 128, "memory limit in MiB")
 	pids := fs.Int("pids", 16, "max number of PIDs")
+	rootfs := fs.String("rootfs", detectedRootfs(), "path to the container root filesystem")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -39,14 +78,19 @@ func Run(args []string) error {
 		return errors.New("no command given: m3alem run -- CMD [ARGS...]")
 	}
 
+	// Validate before creating any host resources so a bad path leaks nothing.
+	if err := validateRootfs(*rootfs); err != nil {
+		return err
+	}
+
 	id, err := NewID()
 	if err != nil {
 		return err
 	}
 
 	cfg := Config{
-		Rootfs:  defaultRootfs,
-		Cgroup:  cgroupParent + "/m3alem-" + id,
+		Rootfs:  *rootfs,
+		Cgroup:  cgroupParent() + "/m3alem-" + id,
 		Netns:   "m3alem-" + id,
 		CPU:     *cpu,
 		Memory:  *mem,
@@ -82,4 +126,18 @@ func Run(args []string) error {
 	fmt.Println(id)
 
 	return runErr
+}
+
+func validateRootfs(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("rootfs %q not found: pass --rootfs PATH or set M3ALEM_ROOTFS (create one with debootstrap)", path)
+		}
+		return fmt.Errorf("stat rootfs %q: %w", path, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("rootfs %q is not a directory", path)
+	}
+	return nil
 }

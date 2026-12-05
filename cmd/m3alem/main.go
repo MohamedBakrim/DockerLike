@@ -12,15 +12,17 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `m3alem - a tiny container runtime
 
 Usage:
-  m3alem run [--cpu PCT] [--mem MiB] [--pids N] -- CMD [ARGS...]
+  m3alem run [--cpu PCT] [--mem MiB] [--pids N] [--rootfs PATH] -- CMD [ARGS...]
   m3alem ps
   m3alem rm [--force] ID
   m3alem help
 
 Flags for run:
-  --cpu   CPU quota as a fraction (default 0.1 = 10%%)
-  --mem   memory limit in MiB (default 128)
-  --pids  max number of PIDs (default 16)
+  --cpu    CPU quota as a fraction (default 0.1 = 10%%)
+  --mem    memory limit in MiB (default 128)
+  --pids   max number of PIDs (default 16)
+  --rootfs container root filesystem (default: $HOME/rootfs;
+           set M3ALEM_ROOTFS to override)
 
 Flags for rm:
   --force kill the container if still running before cleanup
